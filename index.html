@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Gesture Canvas — Callisto</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0f0f0f; color: #f0f0f0; font-family: -apple-system, sans-serif; display: flex; height: 100vh; overflow: hidden; }
+
+  #sidebar { width: 240px; min-width: 240px; display: flex; flex-direction: column; border-right: 1px solid #1e1e1e; padding: 14px; gap: 10px; }
+  h1 { font-size: 14px; font-weight: 500; }
+  .sub { font-size: 11px; color: #444; }
+
+  #camWrap { position: relative; width: 100%; border-radius: 8px; overflow: hidden; background: #111; border: 1px solid #1e1e1e; aspect-ratio: 4/3; }
+  #video { display: block; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+  #camOverlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform: scaleX(-1); pointer-events: none; }
+
+  #gbox { background: #1a1a1a; border: 1px solid #222; border-radius: 8px; padding: 10px 12px; }
+  #gname { font-size: 18px; font-weight: 500; color: #EB9A93; }
+  #ghint { font-size: 11px; color: #555; margin-top: 2px; }
+  #gstate { font-size: 10px; color: #333; margin-top: 4px; font-family: monospace; }
+
+  .legend { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+  .li { font-size: 11px; color: #444; padding-left: 12px; position: relative; }
+  .li::before { content:''; position:absolute; left:0; top:5px; width:6px; height:6px; border-radius:1px; }
+  .li.blue::before  { background:#5B8CFF; }
+  .li.gold::before  { background:#F5C076; }
+  .li.purple::before{ background:#C47EF5; }
+  .li.green::before { background:#7ED4A8; }
+
+  #startBtn { padding: 9px; font-size: 13px; font-weight: 500; background: #EB9A93; color: #1a0a09; border: none; border-radius: 8px; cursor: pointer; margin-top: auto; }
+  #startBtn:disabled { opacity: 0.4; }
+  #statusTxt { font-size: 11px; color: #555; text-align: center; }
+  #clearBtn { padding: 6px; font-size: 11px; background: transparent; border: 1px solid #222; border-radius: 6px; color: #444; cursor: pointer; display: none; }
+  #clearBtn:hover { color: #aaa; border-color: #555; }
+
+  #canvasWrap { flex: 1; position: relative; overflow: hidden; }
+  #drawCanvas { display: block; width: 100%; height: 100%; background: #141414; }
+  #previewCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+
+  #cursor {
+    position: absolute; width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid #EB9A93; transform: translate(-50%,-50%);
+    pointer-events: none; display: none;
+  }
+  #cursor.anchored { background: #EB9A93; }
+  #cursor.grabbing { background: #7ED4A8; border-color: #7ED4A8; width: 20px; height: 20px; }
+
+  #modeTag {
+    position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+    background: rgba(0,0,0,0.8); padding: 5px 16px; border-radius: 20px;
+    font-size: 12px; font-weight: 500; color: #EB9A93; display: none; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+
+<div id="sidebar">
+  <h1>Callisto</h1>
+  <div class="sub">Gesture canvas</div>
+
+  <div id="camWrap">
+    <video id="video" autoplay playsinline muted></video>
+    <canvas id="camOverlay"></canvas>
+  </div>
+
+  <div id="gbox">
+    <div id="gname">—</div>
+    <div id="ghint">show your hand</div>
+    <div id="gstate">state: idle</div>
+  </div>
+
+  <div class="legend">
+    <div class="li blue">Pinch → set anchor</div>
+    <div class="li blue">Move index → size rect</div>
+    <div class="li blue">Pinch again → place rect</div>
+    <div class="li gold">Middle finger up → circle</div>
+    <div class="li purple">Ring finger up → frame</div>
+    <div class="li green">Open hand → hover</div>
+    <div class="li green">Open→Fist over shape → grab</div>
+    <div class="li green">Fist→Open → release</div>
+  </div>
+
+  <button id="startBtn" onclick="init()">Enable camera</button>
+  <div id="statusTxt">Click to start</div>
+  <button id="clearBtn" onclick="shapes=[];redraw()">Clear canvas</button>
+</div>
+
+<div id="canvasWrap">
+  <canvas id="drawCanvas"></canvas>
+  <canvas id="previewCanvas"></canvas>
+  <div id="cursor"></div>
+  <div id="modeTag"></div>
+</div>
+
+<script>
+const video=document.getElementById('video');
+const camOvl=document.getElementById('camOverlay');
+const camCtx=camOvl.getContext('2d');
+const drawCvs=document.getElementById('drawCanvas');
+const dCtx=drawCvs.getContext('2d');
+const prevCvs=document.getElementById('previewCanvas');
+const pCtx=prevCvs.getContext('2d');
+const curEl=document.getElementById('cursor');
+const modeTag=document.getElementById('modeTag');
+
+let shapes=[], nextId=0;
+
+// smoothed cursor
+let sx=0,sy=0;
+function smooth(rx,ry){sx+=(rx-sx)*0.4;sy+=(ry-sy)*0.4;}
+
+// ── state ──────────────────────────────────────────────────
+// IDLE / DRAWING / GRABBING
+let ST='IDLE', drawType=null, ax=0,ay=0;
+let grabbedId=null, gox=0,goy=0;
+
+// pinch edge detection — track consecutive frames in each state
+let pinchCount=0, openCount=0, fistCount=0;
+const EDGE=5; // frames to confirm a gesture transition
+
+const C={rect:'#5B8CFF',circle:'#F5C076',frame:'#C47EF5'};
+
+function resize(){
+  const w=document.getElementById('canvasWrap');
+  drawCvs.width=prevCvs.width=w.offsetWidth;
+  drawCvs.height=prevCvs.height=w.offsetHeight;
+  redraw();
+}
+window.addEventListener('resize',resize);
+
+function redraw(){
+  dCtx.clearRect(0,0,drawCvs.width,drawCvs.height);
+  for(const s of shapes) paint(dCtx,s,false);
+}
+
+function paint(ctx,s,prev){
+  const x=Math.min(s.x1,s.x2),y=Math.min(s.y1,s.y2);
+  const w=Math.abs(s.x2-s.x1),h=Math.abs(s.y2-s.y1);
+  ctx.strokeStyle=prev?s.color+'77':s.color;
+  ctx.fillStyle=prev?s.color+'10':s.color+'1E';
+  ctx.lineWidth=prev?1.5:2;
+  ctx.setLineDash(prev?[6,4]:[]);
+  if(s.type==='circle'){
+    ctx.beginPath();ctx.ellipse((s.x1+s.x2)/2,(s.y1+s.y2)/2,w/2,h/2,0,0,Math.PI*2);
+    ctx.fill();ctx.stroke();
+  } else {
+    ctx.beginPath();ctx.roundRect(x,y,w,h,s.type==='frame'?14:4);
+    ctx.fill();ctx.stroke();
+    if(s.type==='frame'&&!prev){
+      ctx.fillStyle=s.color+'44';
+      ctx.beginPath();ctx.roundRect(x+w*0.35,y+10,w*0.3,6,3);ctx.fill();
+    }
+  }
+  ctx.setLineDash([]);
+  if(!prev&&w>50&&h>24){ctx.fillStyle=s.color+'77';ctx.font='11px -apple-system,sans-serif';ctx.fillText(s.type,x+8,y+h-8);}
+}
+
+function preview(x1,y1,x2,y2,type){
+  pCtx.clearRect(0,0,prevCvs.width,prevCvs.height);
+  if(Math.abs(x2-x1)<8||Math.abs(y2-y1)<8)return;
+  paint(pCtx,{type,color:C[type],x1,y1,x2,y2},true);
+}
+
+function hitShape(px,py){
+  for(let i=shapes.length-1;i>=0;i--){
+    const s=shapes[i];
+    const x=Math.min(s.x1,s.x2),y=Math.min(s.y1,s.y2);
+    if(px>=x&&px<=x+Math.abs(s.x2-s.x1)&&py>=y&&py<=y+Math.abs(s.y2-s.y1))return s;
+  }
+  return null;
+}
+
+function setTag(t){modeTag.textContent=t;modeTag.style.display='block';}
+function clearTag(){modeTag.style.display='none';}
+function setUI(name,hint){
+  document.getElementById('gname').textContent=name;
+  document.getElementById('ghint').textContent=hint;
+  document.getElementById('gstate').textContent='state: '+ST.toLowerCase();
+}
+
+function onFrame(g, rawX, rawY){
+  smooth(rawX,rawY);
+  const cx=sx, cy=sy;
+  curEl.style.left=cx+'px'; curEl.style.top=cy+'px'; curEl.style.display='block';
+
+  const name=g.name;
+
+  // count consecutive frames per gesture class
+  pinchCount = name==='Pinch' ? pinchCount+1 : 0;
+  fistCount  = name==='Fist'  ? fistCount+1  : 0;
+  openCount  = name==='Open hand' ? openCount+1 : 0;
+
+  // edge: gesture confirmed after EDGE consecutive frames
+  const isPinch = pinchCount===EDGE;   // rising edge only
+  const isFist  = fistCount===EDGE;
+  const isOpen  = openCount===EDGE;
+
+  // ── IDLE ────────────────────────────────────────────────
+  if(ST==='IDLE'){
+    curEl.className='';
+    if(isPinch){
+      // shape type from fingers other than thumb+index
+      drawType = g.ext[2] ? 'frame' : g.ext[1] ? 'circle' : 'rect';
+      ax=cx; ay=cy;
+      ST='DRAWING';
+      setTag({rect:'Rectangle',circle:'Circle',frame:'Frame'}[drawType]+' — move to size');
+      curEl.className='anchored';
+    }
+    // grab: fist while hovering over shape
+    if(isFist){
+      const hit=hitShape(cx,cy);
+      if(hit){
+        grabbedId=hit.id; gox=cx-hit.x1; goy=cy-hit.y1;
+        ST='GRABBING'; curEl.className='grabbing';
+        setTag('Grab — move fist, open to release');
+      }
+    }
+    setUI(name, isPinch?'anchor set!':(isFist&&!grabbedId)?'no shape here':
+      name==='Pinch'?'hold to anchor':name==='Open hand'?'hover over shape to grab':
+      name==='Fist'?'close over a shape':'show your hand');
+  }
+
+  // ── DRAWING ─────────────────────────────────────────────
+  else if(ST==='DRAWING'){
+    curEl.className='anchored';
+    // live preview — opposite corner tracks index tip
+    preview(ax,ay,cx,cy,drawType);
+
+    if(isPinch){
+      const w=Math.abs(cx-ax), h=Math.abs(cy-ay);
+      if(w>15&&h>15){
+        shapes.push({id:nextId++,type:drawType,color:C[drawType],x1:ax,y1:ay,x2:cx,y2:cy});
+        redraw();
+      }
+      pCtx.clearRect(0,0,prevCvs.width,prevCvs.height);
+      ST='IDLE'; drawType=null; curEl.className='';
+      clearTag();
+    }
+    setUI(name, isPinch?'placed!':`sizing ${drawType} — pinch to place`);
+  }
+
+  // ── GRABBING ────────────────────────────────────────────
+  else if(ST==='GRABBING'){
+    curEl.className='grabbing';
+    const s=shapes.find(x=>x.id===grabbedId);
+    if(s){
+      const w=s.x2-s.x1,h=s.y2-s.y1;
+      s.x1=cx-gox; s.y1=cy-goy;
+      s.x2=s.x1+w; s.y2=s.y1+h;
+      redraw();
+    }
+    if(isOpen){
+      ST='IDLE'; grabbedId=null; curEl.className=''; clearTag();
+    }
+    setUI(name, isOpen?'released':name==='Fist'?'drag — open hand to release':'open hand to release');
+  }
+}
+
+// ── MediaPipe ────────────────────────────────────────────
+const CONN=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y);}
+
+function classify(lm){
+  const hs=dist(lm[0],lm[9]); if(hs<0.05)return null;
+  const pd=dist(lm[4],lm[8])/hs;
+  const sd=dist(lm[4],lm[20])/hs;
+  const T=0.04;
+  const ext=[(lm[6].y-lm[8].y)>T,(lm[10].y-lm[12].y)>T,(lm[14].y-lm[16].y)>T,(lm[18].y-lm[20].y)>T];
+  const th=dist(lm[4],lm[5])>dist(lm[2],lm[5])*1.2;
+  const count=ext.filter(Boolean).length+(th?1:0);
+  let name;
+  if(pd<0.22)                              name='Pinch';
+  else if(count===0)                       name='Fist';
+  else if(count===1&&ext[0])               name='Point';
+  else if(count===2&&ext[0]&&ext[1])       name='Peace';
+  else if(count===3&&ext[0]&&ext[1]&&ext[2])name='3 Fingers';
+  else if(count>=4&&sd>1.2)                name='Open hand';
+  else if(count>=4)                        name='Spread';
+  else                                     name=count+' up';
+  return {name,count,ext,pd,sd};
+}
+
+function drawCam(lm,W,H){
+  const px=lm.map(p=>({x:p.x*W,y:p.y*H}));
+  camCtx.strokeStyle='#EB9A93';camCtx.lineWidth=1.5;
+  for(const[a,b]of CONN){camCtx.beginPath();camCtx.moveTo(px[a].x,px[a].y);camCtx.lineTo(px[b].x,px[b].y);camCtx.stroke();}
+  for(const p of px){camCtx.beginPath();camCtx.arc(p.x,p.y,3,0,Math.PI*2);camCtx.fillStyle='#E37268';camCtx.fill();}
+}
+
+async function init(){
+  document.getElementById('startBtn').disabled=true;
+  document.getElementById('statusTxt').textContent='Requesting camera...';
+  resize();
+  try{
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'}});
+    await new Promise(r=>video.onloadedmetadata=r);
+    await video.play();
+    document.getElementById('statusTxt').textContent='Loading model...';
+    await new Promise((res,rej)=>{
+      const s=document.createElement('script');
+      s.src='https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/hands.js';
+      s.onload=res;s.onerror=rej;document.head.appendChild(s);
+    });
+    const hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${f}`});
+    hands.setOptions({maxNumHands:1,modelComplexity:1,minDetectionConfidence:0.7,minTrackingConfidence:0.6});
+    hands.onResults(r=>{
+      const W=video.videoWidth||640,H=video.videoHeight||480;
+      camOvl.width=W;camOvl.height=H;camCtx.clearRect(0,0,W,H);
+      if(r.multiHandLandmarks?.length>0){
+        const lm=r.multiHandLandmarks[0];
+        drawCam(lm,W,H);
+        const g=classify(lm);
+        if(!g)return;
+        onFrame(g,(1-lm[8].x)*drawCvs.width,lm[8].y*drawCvs.height);
+      }
+    });
+    document.getElementById('statusTxt').textContent='✦ tracking';
+    document.getElementById('startBtn').textContent='Running';
+    document.getElementById('clearBtn').style.display='block';
+    async function frame(){await hands.send({image:video});requestAnimationFrame(frame);}
+    frame();
+  }catch(e){
+    document.getElementById('statusTxt').textContent='Error: '+e.message;
+    document.getElementById('startBtn').disabled=false;
+  }
+}
+</script>
+</body>
+</html>
